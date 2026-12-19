@@ -1,0 +1,63 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+# Pre-test hook for a pinned OpenStack operator installation or direct upgrade.
+- name: Verify the selected OpenStack operator before starting tests
+  hosts: localhost
+  gather_facts: false
+  vars:
+    operator_namespace: openstack-operators
+    cifmw_openshift_kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/config"
+  tasks:
+    - name: Require a release catalog and explicit target image
+      ansible.builtin.assert:
+        that:
+          - cifmw_operator_check_catalog is search('@sha256:[0-9a-f]{64}$')
+          - cifmw_operator_check_version is match('^v[0-9]+[.][0-9]+[.][0-9]+$')
+          - cifmw_operator_check_digest is match('^sha256:[0-9a-f]{64}$')
+          - cifmw_operator_check_subscription | length > 0
+
+    - name: Recheck the running baseline before a direct operator update
+      when: cifmw_operator_check_from is defined
+      block:
+        - name: Require a different baseline
+          ansible.builtin.assert:
+            that:
+              - cifmw_operator_check_from != cifmw_operator_check_version
+              - cifmw_operator_check_from_digest != cifmw_operator_check_digest
+              - cifmw_operator_check_from_digest is match('^sha256:[0-9a-f]{64}$')
+
+        - name: Verify the source version and record its running pods
+          ansible.builtin.include_tasks: tasks/verify_operator_rollout.yml
+          vars:
+            _version: "{{ cifmw_operator_check_from }}"
+            _digest: "{{ cifmw_operator_check_from_digest }}"
+
+        - name: Approve the Subscription's exact upgrade
+          ansible.builtin.include_role:
+            name: kustomize_deploy
+            tasks_from: subscription_plan.yml
+          vars:
+            cifmw_kustomize_deploy_subscription_name: "{{ cifmw_operator_check_subscription }}"
+            cifmw_kustomize_deploy_installplan_target_version: "{{ cifmw_operator_check_version }}"
+            cifmw_kustomize_deploy_previous_csv: "openstack-operator.{{ cifmw_operator_check_from }}"
+            cifmw_kustomize_deploy_catalog_image: "{{ cifmw_operator_check_catalog }}"
+
+    - name: Verify the requested version, rollout and running images
+      ansible.builtin.include_tasks: tasks/verify_operator_rollout.yml
+      vars:
+        _version: "{{ cifmw_operator_check_version }}"
+        _digest: "{{ cifmw_operator_check_digest }}"

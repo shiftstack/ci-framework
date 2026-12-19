@@ -1,0 +1,128 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+- name: Wait for a complete rollout on the desired digest
+  vars:
+    _deploy: "{{ _deployment.resources[0] }}"
+    _count: "{{ _deploy.spec.replicas | int }}"
+    _images: >-
+      {{ _deploy.spec.template.spec.containers | selectattr('name', 'equalto', _component.container) |
+         map(attribute='image') | list }}
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ _component.deployment }}"
+  register: _deployment
+  retries: 60
+  delay: 10
+  until:
+    - _deployment.resources | length == 1
+    - _count | int > 0
+    - _deploy.status.observedGeneration | default(0) == _deploy.metadata.generation
+    - _deploy.status.updatedReplicas | default(0) == _count | int
+    - _deploy.status.availableReplicas | default(0) == _count | int
+    - _deploy.status.replicas | default(0) == _count | int
+    - _images | length == 1 and _images[0].endswith('@' ~ _digest)
+
+- name: Read ReplicaSets belonging to the operator
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: ReplicaSet
+    label_selectors:
+      - "openstack.org/operator-name={{ _component.label }}"
+  register: _sets
+
+- name: Check every live replica and its named container
+  vars:
+    _live: >-
+      {{ _pods.resources | rejectattr('metadata.deletionTimestamp', 'defined') | list }}
+    _statuses: >-
+      {{ _live | map(attribute='status.containerStatuses', default=[]) | flatten |
+         selectattr('name', 'equalto', _component.container) | list }}
+    _count: "{{ _deployment.resources[0].spec.replicas }}"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Pod
+    label_selectors:
+      - "openstack.org/operator-name={{ _component.label }}"
+  register: _pods
+  retries: 30
+  delay: 10
+  until:
+    - _live | length == _count | int
+    - _live | selectattr('status.phase', 'equalto', 'Running') | length == _count | int
+    - _statuses | length == _count | int
+    - _statuses | selectattr('ready') | selectattr('state.running', 'defined') | length == _count | int
+    - _statuses | map(attribute='imageID') | select('search', '(^|@)' ~ _digest ~ '$') | length == _count | int
+
+- name: Verify fresh pods through the Deployment and ReplicaSet owner chain
+  vars:
+    _owner: "{{ _deployment.resources[0].metadata.uid }}"
+    _rs: >-
+      {%- set owned = [] -%}
+      {%- for rs in _sets.resources -%}
+      {%-   set controllers = rs.metadata.ownerReferences | default([]) |
+                               selectattr('controller', 'defined') | selectattr('controller') |
+                               map(attribute='uid') | list -%}
+      {%-   if controllers == [_owner] -%}
+      {%-     set _ = owned.append(rs.metadata.uid) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ owned }}
+    _controllers: >-
+      {{ _live | map(attribute='metadata.ownerReferences', default=[]) | flatten |
+         selectattr('controller', 'defined') | selectattr('controller') | map(attribute='uid') | list }}
+    _live: "{{ _pods.resources | rejectattr('metadata.deletionTimestamp', 'defined') | list }}"
+    _uids: "{{ _live | map(attribute='metadata.uid') | list }}"
+  block:
+    - name: Reject unrelated replicas, stale pods and unpinned images
+      ansible.builtin.assert:
+        that:
+          - _controllers | length == _live | length
+          - _controllers | difference(_rs) | length == 0
+          - _uids | intersect(_verified_pods | default([])) | length == 0
+          - >-
+            _live | map(attribute='spec.containers') | flatten | selectattr('name', 'equalto', _component.container) |
+            map(attribute='image') | select('search', '@' ~ _digest ~ '$') | length == _live | length
+
+    - name: Check the init operator namespace on the target template and all live pods
+      when:
+        - cifmw_operator_check_namespace_projection | default(false) | bool
+        - _version == cifmw_operator_check_version
+        - _component.container == 'operator'
+      vars:
+        _specs: "{{ [_deployment.resources[0].spec.template.spec] + (_live | map(attribute='spec') | list) }}"
+        _operators: "{{ _specs[_index].containers | selectattr('name', 'equalto', 'operator') | list }}"
+        _namespace_env: >-
+          {{ _operators[0].env | default([]) | selectattr('name', 'equalto', 'OPERATOR_NAMESPACE') | list }}
+      ansible.builtin.assert:
+        that:
+          - _operators | length == 1
+          - _namespace_env | length == 1
+          - _namespace_env[0].value is not defined
+          - _namespace_env[0].valueFrom.fieldRef.fieldPath | default('') == 'metadata.namespace'
+        quiet: true
+      loop: "{{ range(0, _live | length + 1) | list }}"
+      loop_control:
+        loop_var: _index
+
+    - name: Record validated pod identities
+      ansible.builtin.set_fact:
+        _verified_pods: "{{ _verified_pods | default([]) + _uids }}"
+
+    - name: Report the validated operator and pods
+      ansible.builtin.debug:
+        msg: "{{ _component.deployment }} {{ _version }} {{ _digest }} {{ _uids }}"

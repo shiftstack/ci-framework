@@ -1,0 +1,70 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+- name: Check the installed OpenStack release and rollouts
+  module_defaults:
+    kubernetes.core.k8s_info:
+      kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+      namespace: "{{ operator_namespace }}"
+      api_version: operators.coreos.com/v1alpha1
+  vars:
+    _csv: "openstack-operator.{{ _version }}"
+  block:
+    - name: Require the pinned catalog to be ready
+      kubernetes.core.k8s_info:
+        kind: CatalogSource
+        name: openstack-operator-index
+      register: _source
+      failed_when: >-
+        _source is failed or _source.resources | length != 1 or
+        _source.resources[0].spec.image != cifmw_operator_check_catalog or
+        _source.resources[0].status.connectionState.lastObservedState != 'READY'
+
+    - name: Check actual Subscription package, channel, source and installation
+      kubernetes.core.k8s_info:
+        kind: Subscription
+        name: "{{ cifmw_operator_check_subscription }}"
+      register: _selected
+      vars:
+        _resource: "{{ _selected.resources[0] }}"
+      failed_when: >-
+        _selected is failed or _selected.resources | length != 1 or
+        _resource.spec.name != 'openstack-operator' or
+        _resource.spec.channel != 'stable-v1.0' or
+        _resource.spec.source != 'openstack-operator-index' or
+        _resource.spec.sourceNamespace != operator_namespace or
+        _resource.status.installedCSV != _csv
+
+    - name: Confirm the installed CSV is healthy
+      kubernetes.core.k8s_info:
+        kind: ClusterServiceVersion
+        name: "{{ _csv }}"
+      register: _release
+      failed_when: >-
+        _release is failed or _release.resources | length != 1 or
+        _release.resources[0].status.phase != 'Succeeded'
+
+    - name: Check both the init operator and its managed controller
+      ansible.builtin.include_tasks: verify_operator_pods.yml
+      loop:
+        - deployment: openstack-operator-controller-init
+          label: openstack-init
+          container: operator
+        - deployment: openstack-operator-controller-manager
+          label: openstack
+          container: manager
+      loop_control:
+        loop_var: _component

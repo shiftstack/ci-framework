@@ -1,0 +1,175 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+# Resolve one Subscription before considering a write. Never fall back to
+# the first unapproved InstallPlan in the namespace.
+- name: Approve the manual InstallPlan referenced by the OpenStack Subscription
+  module_defaults:
+    kubernetes.core.k8s_info: &olm_defaults
+      kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+      api_key: "{{ cifmw_openshift_token | default(omit) }}"
+      context: "{{ cifmw_openshift_context | default(omit) }}"
+      namespace: "{{ operator_namespace }}"
+      api_version: operators.coreos.com/v1alpha1
+    kubernetes.core.k8s_json_patch: *olm_defaults
+  vars:
+    _sub: "{{ _subscription.resources[0] }}"
+    _ref: "{{ _sub.status.installPlanRef }}"
+    _csv: "{{ _sub.status.currentCSV }}"
+    _version: >-
+      {{ cifmw_kustomize_deploy_installplan_target_version |
+         default(cifmw_ci_gen_kustomize_values_deployment_version | default('')) | trim }}
+    _plan: "{{ _pending_plan.resources[0] }}"
+  block:
+    - name: Wait for a referenced plan for a different OpenStack CSV
+      kubernetes.core.k8s_info:
+        kind: Subscription
+        name: "{{ cifmw_kustomize_deploy_subscription_name }}"
+      register: _subscription
+      retries: 30
+      delay: 10
+      until:
+        - _subscription.resources | length == 1
+        - _ref.name | default('') | length > 0
+        - _ref.uid | default('') | length > 0
+        - _ref.namespace | default('') == operator_namespace
+        - _csv | default('') is match('^openstack-operator[.]v[0-9]+[.][0-9]+[.][0-9]+$')
+        - _csv != _sub.status.installedCSV | default('')
+        - _version | length == 0 or _csv == 'openstack-operator.' ~ _version
+
+    - name: Require the configured package and source
+      ansible.builtin.assert:
+        that:
+          - _sub.metadata.uid | length > 0
+          - _sub.metadata.deletionTimestamp is not defined
+          - _sub.spec.name == 'openstack-operator'
+          - _sub.spec.installPlanApproval == 'Manual'
+          - _sub.spec.channel == 'stable-v1.0'
+          - _sub.spec.source == 'openstack-operator-index'
+          - _sub.spec.sourceNamespace == operator_namespace
+          - cifmw_kustomize_deploy_previous_csv is not defined or _sub.status.installedCSV == cifmw_kustomize_deploy_previous_csv
+
+    - name: Check the CatalogSource before approving a pinned upgrade
+      when: cifmw_kustomize_deploy_catalog_image is defined
+      kubernetes.core.k8s_info:
+        kind: CatalogSource
+        name: "{{ _sub.spec.source }}"
+      register: _catalog
+      failed_when: >-
+        _catalog is failed or _catalog.resources | length != 1 or
+        _catalog.resources[0].spec.image != cifmw_kustomize_deploy_catalog_image or
+        _catalog.resources[0].status.connectionState.lastObservedState != 'READY'
+
+    - name: Wait for the referenced InstallPlan to finish resolution
+      kubernetes.core.k8s_info:
+        kind: InstallPlan
+        name: "{{ _ref.name }}"
+      register: _pending_plan
+      retries: 30
+      delay: 10
+      until:
+        - _pending_plan.resources | length == 1
+        - _plan.status.phase | default('') not in ['', 'Planning']
+
+    - name: Reject stale plans and verify the source of the target CSV step
+      vars:
+        _steps: >-
+          {{ _plan.status.plan | map(attribute='resource') |
+             selectattr('kind', 'equalto', 'ClusterServiceVersion') |
+             selectattr('name', 'equalto', _csv) | list }}
+      ansible.builtin.assert:
+        that:
+          - _plan.metadata.uid == _ref.uid
+          - _plan.metadata.deletionTimestamp is not defined
+          - _plan.metadata.resourceVersion | length > 0
+          - _plan.spec.approval == 'Manual'
+          - _plan.spec.approved is false
+          - _plan.status.phase == 'RequiresApproval'
+          - _plan.spec.clusterServiceVersionNames | select('equalto', _csv) | length == 1
+          - _steps | length == 1
+          - _steps[0].sourceName == _sub.spec.source
+          - _steps[0].sourceNamespace == _sub.spec.sourceNamespace
+
+    - name: Recheck the Subscription immediately before approval
+      kubernetes.core.k8s_info:
+        kind: Subscription
+        name: "{{ cifmw_kustomize_deploy_subscription_name }}"
+      register: _current_subscription
+      failed_when: >-
+        _current_subscription is failed or _current_subscription.resources | length != 1 or
+        _current_subscription.resources[0].metadata.uid != _sub.metadata.uid or
+        _current_subscription.resources[0].metadata.deletionTimestamp is defined or
+        _current_subscription.resources[0].spec != _sub.spec or
+        _current_subscription.resources[0].status.installPlanRef.uid != _ref.uid or
+        _current_subscription.resources[0].status.installPlanRef.name != _ref.name or
+        _current_subscription.resources[0].status.installPlanRef.namespace != operator_namespace or
+        _current_subscription.resources[0].status.currentCSV != _csv or
+        _current_subscription.resources[0].status.installedCSV | default('') != _sub.status.installedCSV | default('')
+
+    - name: Approve only this revision of this plan
+      kubernetes.core.k8s_json_patch:
+        kind: InstallPlan
+        name: "{{ _ref.name }}"
+        patch:
+          - op: test
+            path: /metadata/uid
+            value: "{{ _ref.uid }}"
+          - op: test
+            path: /metadata/resourceVersion
+            value: "{{ _plan.metadata.resourceVersion }}"
+          - op: test
+            path: /spec/approved
+            value: false
+          - op: replace
+            path: /spec/approved
+            value: true
+
+    - name: Wait for the same plan to complete
+      kubernetes.core.k8s_info:
+        kind: InstallPlan
+        name: "{{ _ref.name }}"
+      register: _approved_plan
+      retries: "{{ cifmw_kustomize_deploy_retries_install_plan }}"
+      delay: "{{ cifmw_kustomize_deploy_delay }}"
+      until:
+        - _approved_plan.resources | length == 1
+        - _approved_plan.resources[0].metadata.uid == _ref.uid
+        - _approved_plan.resources[0].status.phase == 'Complete'
+
+    - name: Verify that the same Subscription installed the selected CSV
+      kubernetes.core.k8s_info:
+        kind: Subscription
+        name: "{{ cifmw_kustomize_deploy_subscription_name }}"
+      register: _installed
+      retries: 30
+      delay: 10
+      until:
+        - _installed.resources | length == 1
+        - _installed.resources[0].metadata.uid == _sub.metadata.uid
+        # Initial installation can already have a newer plan waiting for approval.
+        - cifmw_kustomize_deploy_previous_csv is not defined or _installed.resources[0].status.currentCSV | default('') == _csv
+        - _installed.resources[0].status.installedCSV | default('') == _csv
+
+    - name: Require a successful target CSV
+      kubernetes.core.k8s_info:
+        kind: ClusterServiceVersion
+        name: "{{ _csv }}"
+      register: _installed_csv
+      retries: 30
+      delay: 10
+      until:
+        - _installed_csv.resources | length == 1
+        - _installed_csv.resources[0].status.phase | default('') == 'Succeeded'

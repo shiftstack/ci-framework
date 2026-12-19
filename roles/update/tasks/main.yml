@@ -45,12 +45,10 @@
 - name: Install plan
   ansible.builtin.include_role:
     name: kustomize_deploy
-    tasks_from: install_plan.yml
+    tasks_from: >-
+      {{ 'subscription_plan.yml' if cifmw_kustomize_deploy_subscription_name is defined else 'install_plan.yml' }}
   vars:
-    # Disable version filtering during update: approve the next
-    # available unapproved InstallPlan regardless of CSV version.
-    # The initially deployed version's plan is already approved;
-    # the update needs to approve the newer version's plan.
+    # The initial version does not apply to the pending update.
     cifmw_kustomize_deploy_installplan_target_version: ''
   when:
     - cifmw_ci_gen_kustomize_values_installplan_approval is defined
@@ -58,6 +56,7 @@
 
 - name: Validate subscription CSV version after installplan
   when:
+    - cifmw_kustomize_deploy_subscription_name is not defined
     - cifmw_ci_gen_kustomize_values_installplan_approval is defined
     - cifmw_ci_gen_kustomize_values_installplan_approval | lower == 'manual'
   block:

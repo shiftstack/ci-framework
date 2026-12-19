@@ -227,14 +227,20 @@
                 oc logs -n openshift-operator-lifecycle-manager -l app=catalog-operator
 
     - name: Install plan
-      ansible.builtin.include_tasks: install_plan.yml
+      ansible.builtin.include_tasks: >-
+        {{ 'subscription_plan.yml' if cifmw_kustomize_deploy_subscription_name is defined else 'install_plan.yml' }}
       when:
         - not cifmw_kustomize_deploy_skip_openstack_operator_catalog | default(false) | bool
         - cifmw_ci_gen_kustomize_values_installplan_approval is defined
         - cifmw_ci_gen_kustomize_values_installplan_approval | lower == 'manual'
 
     - name: Wait for the openstack operators InstallPlan to be finished
-      when: not cifmw_kustomize_deploy_skip_openstack_operator_catalog | default(false) | bool
+      when:
+        - not cifmw_kustomize_deploy_skip_openstack_operator_catalog | default(false) | bool
+        # Named manual approval already waited for the exact plan and CSV.
+        - >-
+          cifmw_kustomize_deploy_subscription_name is not defined or
+          cifmw_ci_gen_kustomize_values_installplan_approval | default('') | lower != 'manual'
       vars:
         _install_plan: >-
           {{

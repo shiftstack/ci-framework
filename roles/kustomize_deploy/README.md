@@ -10,6 +10,17 @@ to select the proper architecture-based scenario to deploy. If not provided, the
 with a message.
 ```
 
+### Manual OpenStack operator approval
+
+Set `cifmw_kustomize_deploy_subscription_name` to use the named
+Subscription for a manual installation or update on `stable-v1.0` from
+`openstack-operator-index` in the operator namespace. The task waits for
+its referenced InstallPlan, verifies the CSV step and approves that plan
+only if its UID and resource version still match. Set
+`cifmw_kustomize_deploy_previous_csv` to require an installed baseline
+and `cifmw_kustomize_deploy_catalog_image` to pin the CatalogSource image.
+Leave the Subscription name unset to preserve the existing selection path.
+
 ### default resources
 
 - `cifmw_kustomize_deploy_basedir`: _(string)_ Base directory for the
