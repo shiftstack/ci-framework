@@ -42,14 +42,49 @@
         dest: "{{ cifmw_test_operator_crs_path }}/{{ test_operator_instance_name }}.yaml"
         mode: '0644'
 
+    - name: Check for an existing test resource before applying the manifest
+      when: cifmw_test_operator_require_fresh_run | bool
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+        api_key: "{{ cifmw_openshift_token | default(omit) }}"
+        context: "{{ cifmw_openshift_context | default(omit) }}"
+        api_version: "{{ test_operator_cr.apiVersion }}"
+        kind: "{{ test_operator_cr.kind }}"
+        namespace: "{{ test_operator_cr.metadata.namespace }}"
+        name: "{{ test_operator_cr.metadata.name }}"
+      register: _test_operator_existing
+      failed_when: _test_operator_existing is failed or _test_operator_existing.resources | length > 0
+
+    - name: Reject leftover log claims before starting a fresh test
+      when: cifmw_test_operator_require_fresh_run | bool
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
+        api_key: "{{ cifmw_openshift_token | default(omit) }}"
+        context: "{{ cifmw_openshift_context | default(omit) }}"
+        namespace: "{{ stage_vars_dict.cifmw_test_operator_namespace }}"
+        kind: PersistentVolumeClaim
+        label_selectors:
+          - "instanceName={{ test_operator_instance_name }}"
+      register: _test_operator_existing_logs
+      failed_when: _test_operator_existing_logs is failed or _test_operator_existing_logs.resources | length > 0
+
     - name: Start tests - {{ run_test_fw }}
+      register: _test_operator_run
       kubernetes.core.k8s:
         kubeconfig: "{{ cifmw_openshift_kubeconfig }}"
         api_key: "{{ cifmw_openshift_token | default(omit)}}"
         context: "{{ cifmw_openshift_context | default(omit)}}"
         state: present
-        wait: true
+        # Keep the creation UID in strict mode. The following pod query waits for readiness.
+        wait: "{{ not (cifmw_test_operator_require_fresh_run | bool) }}"
         src: "{{ cifmw_test_operator_crs_path }}/{{ test_operator_instance_name }}.yaml"
+
+    - name: Require a new test run when requested
+      when: cifmw_test_operator_require_fresh_run | bool
+      ansible.builtin.assert:
+        that:
+          - _test_operator_run.method == 'create'
+        fail_msg: "Test resource {{ test_operator_instance_name }} already exists. Use a distinct name for each run."
 
     - name: Wait for the last Pod to be Completed - {{ run_test_fw }}
       kubernetes.core.k8s_info:
@@ -69,15 +104,10 @@
       ignore_errors: true
       register: testpod
 
-    - name: Check whether timed out - {{ run_test_fw }}
+    - name: Check whether the last pod wait failed - {{ run_test_fw }}
       ansible.builtin.set_fact:
-        testpod_timed_out: >-
-          {{ testpod.attempts == (cifmw_test_operator_timeout / 10) | round | int }}
-
-    - name: Collect logs
-      when:
-        - not testpod_timed_out
-      ansible.builtin.include_tasks: collect-logs.yaml
+        testpod_wait_failed: >-
+          {{ testpod is failed }}
 
     - name: Get list of all pods
       kubernetes.core.k8s_info:
@@ -99,6 +129,11 @@
         label_selectors:
           - "instanceName={{ test_operator_instance_name }}"
 
+    - name: Collect logs
+      when:
+        - not testpod_wait_failed
+      ansible.builtin.include_tasks: collect-logs.yaml
+
     - name: Get status from test pods
       ansible.builtin.set_fact:
         pod_status: >-
@@ -109,9 +144,33 @@
           }}
 
     - name: Check whether test pods finished successfully
+      vars:
+        # Runners without a workflow still create a single pod at index zero.
+        _expected_steps: >-
+          {{ range(0, [test_operator_workflow | length, 1] | max) | map('string') | sort }}
+        _observed_steps: >-
+          {{
+            test_pod_results.resources |
+            map(attribute='metadata.labels.workflowStep', default='') |
+            sort
+          }}
+        _controller_uids: >-
+          {{
+            test_pod_results.resources |
+            map(attribute='metadata.ownerReferences', default=[]) | flatten |
+            selectattr('controller', 'defined') | selectattr('controller') |
+            map(attribute='uid') | list
+          }}
       ansible.builtin.set_fact:
         successful_execution: >-
           {{
+            not testpod_wait_failed and
+            _observed_steps == _expected_steps and
+            (
+              not cifmw_test_operator_require_fresh_run | bool or
+              _controller_uids == [_test_operator_run.result.metadata.uid] * (_expected_steps | length)
+            ) and
+            test_pod_results.resources | selectattr('metadata.deletionTimestamp', 'defined') | list | length == 0 and
             pod_status | length == 1 and
             pod_status | first == 'Succeeded'
           }}

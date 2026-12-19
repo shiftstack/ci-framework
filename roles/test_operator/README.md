@@ -26,6 +26,7 @@ Execute tests via the [test-operator](https://openstack-k8s-operators.github.io/
 * `cifmw_test_operator_namespace`: (String) Namespace inside which all the resources are created. Default value: `openstack`
 * `cifmw_test_operator_node_selector`: (Dict) `nodeSelector` value that is applied to all pods spawned by the test-operator and to the test-operator-controller-manager and test-operator-logs pods. Default value: `{}`
 * `cifmw_test_operator_privileged`: (Boolean) Spawn the test pods with `allowPrivilegedEscalation: true` and default linux capabilities. This is required for certain test-operator functionalities to work properly (e.g.: `extraRPMs`, certain set of tobiko tests). Default value: `false`
+* `cifmw_test_operator_require_fresh_run`: (Boolean) Require a new test resource, its own test pods and a new log pod. Reject leftover log claims and check that the collected claims match the test pods. Set distinct names for repeated stages. Default value: `false`
 * `cifmw_test_operator_selinux_level`: (String) SELinux level for pods spawned by test-operator. Note: Setting a custom value requires `cifmw_test_operator_privileged: true`. Default value: `{{ 's0:c478,c978' if cifmw_test_operator_privileged | bool else '' }}`
 * `cifmw_test_operator_stages`: (List) List of dictionaries defining the stages that should be used in the test operator role. List items options are:
   * `name`: (String) The name of the stage. The name must be unique.

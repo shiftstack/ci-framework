@@ -23,6 +23,7 @@ cifmw_test_operator_stages:
   - name: tempest
     type: tempest
 cifmw_test_operator_fail_on_test_failure: true
+cifmw_test_operator_require_fresh_run: false
 cifmw_test_operator_artifacts_basedir: "{{ cifmw_basedir }}/tests/test_operator"
 cifmw_test_operator_namespace: openstack
 cifmw_test_operator_controller_namespace: openstack-operators
